@@ -74,6 +74,7 @@ export type SsrMeasurement = {
   medianMs: number;
   p90Ms: number;
   roundMediansMs: number[];
+  htmlBytes?: number;
   overControl: {
     medianDeltaMs: number;
     minDeltaMs: number;
