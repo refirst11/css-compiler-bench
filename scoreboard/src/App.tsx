@@ -599,6 +599,7 @@ function SsrTable({ measurements }: { measurements: SsrMeasurement[] }) {
             <th>Mechanism</th>
             <th className="number">Median</th>
             <th className="number">p90</th>
+            <th className="number">HTML</th>
             <th className="number">Over control</th>
           </tr>
         </thead>
@@ -614,6 +615,9 @@ function SsrTable({ measurements }: { measurements: SsrMeasurement[] }) {
               </td>
               <td className="number">{item.medianMs.toFixed(2)} ms</td>
               <td className="number">{item.p90Ms.toFixed(2)} ms</td>
+              <td className="number">
+                {item.htmlBytes === undefined ? "—" : formatBytes(item.htmlBytes, "KB")}
+              </td>
               <td className="number">
                 {item.overControl === null ? (
                   "control"
