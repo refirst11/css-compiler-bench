@@ -73,26 +73,30 @@ async function waitReady(url: string) {
 async function render(url: string, headers: Record<string, string>) {
   const t0 = performance.now();
   const response = await fetch(url, { headers });
-  await response.arrayBuffer();
+  const body = await response.arrayBuffer();
   const elapsed = performance.now() - t0;
   if (!response.ok) throw new Error(`${url} answered ${response.status}`);
   const cache = response.headers.get("x-nextjs-cache");
   if (cache && cache !== "REVALIDATED") {
     throw new Error(`${url} was served from the cache (${cache}), not rendered`);
   }
-  return elapsed;
+  return { elapsed, bytes: body.byteLength };
 }
 
+// The rendered page is the same on every request, so its size is read once. It
+// is the decoded HTML, RSC payload included: a lane whose time sits above what
+// its size predicts is paying for work at render, not for markup.
 async function measure(lane: Lane, port: number) {
   const headers = { "x-prerender-revalidate": previewModeId(lane) };
   const url = `http://127.0.0.1:${port}/`;
   const server = start(lane, port);
   try {
     await waitReady(url);
-    for (let i = 0; i < WARMUP_REQUESTS; i++) await render(url, headers);
+    let htmlBytes = 0;
+    for (let i = 0; i < WARMUP_REQUESTS; i++) htmlBytes = (await render(url, headers)).bytes;
     const samples: number[] = [];
-    for (let i = 0; i < REQUESTS; i++) samples.push(await render(url, headers));
-    return samples;
+    for (let i = 0; i < REQUESTS; i++) samples.push((await render(url, headers)).elapsed);
+    return { samples, htmlBytes };
   } finally {
     stop(server);
   }
@@ -116,6 +120,7 @@ async function run() {
   // Per lane, the median of each round's requests.
   const medians = new Map<string, number[]>();
   const samples = new Map<string, number[]>();
+  const htmlBytes = new Map<string, number>();
   for (let round = 0; round < ROUNDS; round++) {
     const offset = round % laneList.length;
     const order = [...laneList.slice(offset), ...laneList.slice(0, offset)];
@@ -123,7 +128,8 @@ async function run() {
     for (const lane of order) {
       if (failures.has(lane.name)) continue;
       try {
-        const times = await measure(lane, ports.get(lane.name)!);
+        const { samples: times, htmlBytes: bytes } = await measure(lane, ports.get(lane.name)!);
+        htmlBytes.set(lane.name, bytes);
         medians.set(lane.name, [...(medians.get(lane.name) ?? []), quantile(times, 0.5)]);
         samples.set(lane.name, [...(samples.get(lane.name) ?? []), ...times]);
         console.log(`   ${lane.label}\t${quantile(times, 0.5).toFixed(2)} ms`);
@@ -166,6 +172,7 @@ async function run() {
         medianMs: quantile(rounds, 0.5),
         p90Ms: quantile(all, 0.9),
         roundMediansMs: rounds,
+        htmlBytes: htmlBytes.get(lane.name)!,
         overControl,
       };
     });
@@ -181,6 +188,7 @@ async function run() {
         {
           "median (ms)": m.medianMs.toFixed(2),
           "p90 (ms)": m.p90Ms.toFixed(2),
+          "HTML (KB)": (m.htmlBytes / 1024).toFixed(1),
           "over control (ms)": m.overControl
             ? `${m.overControl.medianDeltaMs.toFixed(2)}${m.overControl.significant ? "" : " (noise)"}`
             : "control",
