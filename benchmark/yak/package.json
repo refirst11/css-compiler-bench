@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "bench": {
-    "label": "yak",
+    "label": "yak (styled)",
     "scaleKind": "yak",
     "mechanism": "rewrites-ast"
   },
