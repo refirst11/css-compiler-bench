@@ -300,6 +300,18 @@ function BuildTable({ measurements }: { measurements: BuildMeasurement[] }) {
 // the palette runs out at eight and the lines cross in a band a few tenths of a
 // second wide. One panel per lane on a shared scale compares the slopes without
 // asking the reader to hold a legend in their head.
+function phaseRow(name: string, first?: number | null, last?: number | null) {
+  if (first == null && last == null) return null;
+  const cell = (value?: number | null) => (value == null ? "—" : `${value.toFixed(2)} s`);
+  return (
+    <tr>
+      <th scope="row">{name}</th>
+      <td>{cell(first)}</td>
+      <td>{cell(last)}</td>
+    </tr>
+  );
+}
+
 function ScaleChart({
   data,
   control,
@@ -459,6 +471,11 @@ function ScaleChart({
                     <td>{first.buildSeconds.toFixed(2)} s</td>
                     <td>{last.buildSeconds.toFixed(2)} s</td>
                   </tr>
+                  {/* Two phases of the same build, as Next reports them. They
+                      do not add up to the build time: the rest is startup,
+                      page data and static generation. */}
+                  {phaseRow("compile", first.compileSeconds, last.compileSeconds)}
+                  {phaseRow("type check", first.typecheckSeconds, last.typecheckSeconds)}
                   {project !== control ? (
                     <tr>
                       <th scope="row">vs CSS Modules</th>
