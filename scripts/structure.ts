@@ -115,7 +115,7 @@ function readFiles(dir: string, filter: (name: string) => boolean): BuildFile[] 
 // vanilla-extract's or the shared `page.module.css`, which is excluded anyway.
 // Zyzz's identifiers (`z_fsqt4X0`) take the same authority for the same reason.
 const GENERATED = /-module__|^x[a-z0-9]{5,}$/;
-const BROAD_CSS_AUTHORITY = new Set(["devup-ui", "yak", "vanilla-extract", "zyzz"]);
+const BROAD_CSS_AUTHORITY = new Set(["devup-ui", "yak", "yak-css", "vanilla-extract", "zyzz"]);
 
 // Tailwind's utility names -- `p-2`, `border`, `min-[800px]:mb-3` -- match
 // neither pattern in GENERATED, and loosening that regex enough to admit
