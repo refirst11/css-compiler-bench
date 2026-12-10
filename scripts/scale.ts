@@ -28,6 +28,19 @@ function countsFromArgs() {
   return counts;
 }
 
+// Every kind renders each definition through its own JSX component, styled
+// ones included: about a second per thousand definitions of the type check is
+// the JSX itself, and a fixture without it would be credited for not having it.
+// Next prints how long its compile and type check took. They are read off the
+// build log rather than timed separately, so the split costs no extra build;
+// null when a build does not print the phase (a lane without TypeScript).
+function phaseSeconds(log: string, pattern: RegExp): number | null {
+  const match = log.match(pattern);
+  if (!match) return null;
+  const value = Number(match[1]);
+  return match[2] === "ms" ? value / 1000 : value;
+}
+
 function scaleSource(kind, count) {
   const definitions = [];
 
@@ -42,7 +55,7 @@ function scaleSource(kind, count) {
       );
     } else if (kind === "plumeria-styled") {
       definitions.push(
-        `const Scale${i} = styled.div({ display: "inline-block", padding: "${pad(i)}" });`,
+        `const Styled${i} = styled.div({ display: "inline-block", padding: "${pad(i)}" });\nconst Scale${i} = () => <Styled${i}>Scale fixture</Styled${i}>;`,
       );
     } else if (kind === "stylex") {
       definitions.push(
@@ -62,11 +75,11 @@ function scaleSource(kind, count) {
       );
     } else if (kind === "styled-components") {
       definitions.push(
-        `const Scale${i} = styled.div\`display: inline-block; padding: ${pad(i)};\`;`,
+        `const Styled${i} = styled.div\`display: inline-block; padding: ${pad(i)};\`;\nconst Scale${i} = () => <Styled${i}>Scale fixture</Styled${i}>;`,
       );
     } else if (kind === "yak") {
       definitions.push(
-        `const Scale${i} = styled.div\`display: inline-block; padding: ${pad(i)};\`;`,
+        `const Styled${i} = styled.div\`display: inline-block; padding: ${pad(i)};\`;\nconst Scale${i} = () => <Styled${i}>Scale fixture</Styled${i}>;`,
       );
     } else if (kind === "yak-css") {
       definitions.push(
@@ -185,7 +198,14 @@ function restore(snapshot) {
   }
 }
 
-type ScaleRow = { count: number; project: string; label: string; buildSeconds: number };
+type ScaleRow = {
+  count: number;
+  project: string;
+  label: string;
+  buildSeconds: number;
+  compileSeconds: number | null;
+  typecheckSeconds: number | null;
+};
 
 function slopesFrom(rows: ScaleRow[], counts: number[]) {
   const ordered = [...counts].sort((a, b) => a - b);
@@ -273,15 +293,28 @@ function run() {
             timeout: BUILD_TIMEOUT_MS,
           });
           const start = performance.now();
-          execSync("npm run build", {
+          const log = execSync("npm run build 2>&1", {
             cwd: lane.dir,
             env,
-            stdio: "ignore",
+            encoding: "utf8",
+            maxBuffer: 64 * 1024 * 1024,
             timeout: BUILD_TIMEOUT_MS,
           });
           const seconds = (performance.now() - start) / 1000;
-          rows.push({ count, project: lane.name, label: lane.label, buildSeconds: seconds });
-          console.log(`${count}\t${lane.name}\t${seconds.toFixed(3)}s`);
+          const compileSeconds = phaseSeconds(log, /Compiled successfully in ([\d.]+)(ms|s)\b/);
+          const typecheckSeconds = phaseSeconds(log, /Finished TypeScript in ([\d.]+)(ms|s)\b/);
+          rows.push({
+            count,
+            project: lane.name,
+            label: lane.label,
+            buildSeconds: seconds,
+            compileSeconds,
+            typecheckSeconds,
+          });
+          console.log(
+            `${count}\t${lane.name}\t${seconds.toFixed(3)}s` +
+              `\t(compile ${compileSeconds?.toFixed(2) ?? "?"}s, types ${typecheckSeconds?.toFixed(2) ?? "?"}s)`,
+          );
         } catch (error) {
           const reason = error instanceof Error ? error.message.split("\n")[0] : String(error);
           failures.set(lane.name, `at count ${count}: ${reason}`);
