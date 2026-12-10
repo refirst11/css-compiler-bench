@@ -43,6 +43,9 @@ export type ScaleMeasurement = {
   project: string;
   label: string;
   buildSeconds: number;
+  // Read off Next's build log; absent in results recorded before the split.
+  compileSeconds?: number | null;
+  typecheckSeconds?: number | null;
 };
 
 export type StructureMeasurement = {
