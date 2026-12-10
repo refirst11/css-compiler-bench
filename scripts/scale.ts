@@ -40,6 +40,10 @@ function scaleSource(kind, count) {
       definitions.push(
         `const style${i} = css.create({ item: { display: "inline-block", padding: "${pad(i)}" } });\nconst Scale${i} = () => <div sx={style${i}.item}>Scale fixture</div>;`,
       );
+    } else if (kind === "plumeria-styled") {
+      definitions.push(
+        `const Scale${i} = styled.div({ display: "inline-block", padding: "${pad(i)}" });`,
+      );
     } else if (kind === "stylex") {
       definitions.push(
         `const style${i} = stylex.create({ item: { display: "inline-block", padding: "${pad(i)}" } });\nconst Scale${i} = () => <div {...stylex.props(style${i}.item)}>Scale fixture</div>;`,
@@ -64,6 +68,10 @@ function scaleSource(kind, count) {
       definitions.push(
         `const Scale${i} = styled.div\`display: inline-block; padding: ${pad(i)};\`;`,
       );
+    } else if (kind === "yak-css") {
+      definitions.push(
+        `const Scale${i} = () => <div css={css\`display: inline-block; padding: ${pad(i)};\`}>Scale fixture</div>;`,
+      );
     } else if (kind === "linaria") {
       definitions.push(
         `const style${i} = css\`display: inline-block; padding: ${pad(i)};\`;\nconst Scale${i} = () => <div className={style${i}}>Scale fixture</div>;`,
@@ -86,9 +94,11 @@ function scaleSource(kind, count) {
     "vanilla-extract": 'import * as styles from "./Scale.css";',
     panda: 'import { css } from "../../styled-system/css";',
     plumeria: 'import * as css from "@plumeria/core";',
+    "plumeria-styled": 'import { styled } from "@plumeria/react";',
     stylex: 'import * as stylex from "@stylexjs/stylex";',
     devup: 'import { Box } from "@devup-ui/react";',
     yak: 'import { styled } from "@yak/react";',
+    "yak-css": 'import { css } from "@yak/react";',
     "styled-components": 'import styled from "styled-components";',
     linaria: 'import { css } from "@linaria/core";',
     zyzz: 'import { style } from "zyzz";',
