@@ -42,6 +42,14 @@ function probeFiles(lane: Lane, probeCase: ProbeCase = "literal") {
       kind === "plumeria"
         ? "<div sx={styles.probe}>probe</div>"
         : "<div {...css.props(styles.probe)}>probe</div>";
+  } else if (kind === "plumeria-styled") {
+    imports = 'import { styled } from "@plumeria/react";';
+    declaration = `const Probe = styled.div({ letterSpacing: ${expression} });`;
+    element = "<Probe>probe</Probe>";
+  } else if (kind === "yak-css") {
+    imports = 'import { css } from "@yak/react";';
+    const interpolation = probeCase === "literal" ? sentinel : "${VALUE}";
+    element = "<div css={css`letter-spacing: " + interpolation + ";`}>probe</div>";
   } else if (kind === "zyzz") {
     imports = 'import { style } from "zyzz";';
     declaration = `namespace styles { export const probe = style({ letterSpacing: ${expression} }); }`;
