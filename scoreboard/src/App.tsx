@@ -351,12 +351,11 @@ function ScaleChart({
 
   const x = (count: number) => {
     if (counts.length < 2) return (padLeft + width - padRight) / 2;
-    const span = Math.log10(counts[counts.length - 1]) - Math.log10(counts[0]);
+    const span = counts[counts.length - 1] - counts[0];
     return (
       padLeft +
       inset +
-      ((Math.log10(count) - Math.log10(counts[0])) / span) *
-        (width - padLeft - padRight - 2 * inset)
+      ((count - counts[0]) / span) * (width - padLeft - padRight - 2 * inset)
     );
   };
   const y = (value: number) =>
