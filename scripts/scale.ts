@@ -9,7 +9,7 @@ import { numberFromEnv, selectedLanes, type Lane } from "./lanes.ts";
 // number of rendered instances in the main benchmark. The generated source is
 // restored in finally so running this command never leaves the worktree dirty.
 const laneList = selectedLanes();
-const defaultCounts = [10, 100, 1000];
+const defaultCounts = [1, 500, 1000];
 const BUILD_TIMEOUT_MS = numberFromEnv("BENCHMARK_BUILD_TIMEOUT_MS", 10 * 60 * 1000);
 
 // Every definition gets its own padding, so a count of N emits N distinct
