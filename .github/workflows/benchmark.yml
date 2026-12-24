@@ -15,7 +15,7 @@ on:
         description: Distinct styled definitions to sweep, comma separated.
         type: string
         required: false
-        default: "10,100,1000"
+        default: "1,500,1000"
       lanes:
         description: Restrict to these lanes (comma separated); the control lane is always included.
         type: string
@@ -53,7 +53,7 @@ env:
   # stops the Williams design from putting every lane in every position, and
   # behind every other lane, exactly once.
   BENCHMARK_ITERATIONS: ${{ github.event.inputs.iterations || '' }}
-  BENCHMARK_SCALE_COUNTS: ${{ github.event.inputs.scale_counts || '10,100,1000' }}
+  BENCHMARK_SCALE_COUNTS: ${{ github.event.inputs.scale_counts || '1,500,1000' }}
   BENCHMARK_LANES: ${{ github.event.inputs.lanes || '' }}
   NEXT_TELEMETRY_DISABLED: "1"
 
