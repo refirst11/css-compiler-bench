@@ -108,7 +108,7 @@ scoreboard/         the Vite + React report
 | --------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Cold build**        | seconds ↓              | what one clean `next build` costs this lane                                                                                                   |
 | **Library cost**      | ms                     | that build minus the control — everything adopting the library entails; median and 95% interval from each round's difference from the control |
-| **Scale**             | compile s, ms per file | whether compile cost tracks the number of _component files_, from 1 to 1,000 with ten distinct definitions in each                            |
+| **Scale**             | compile s, ms per file | whether compile cost tracks the number of _component files_, from 1 to 1,000 with ten styled definitions in each                              |
 | **`.next` and CSS**   | bytes                  | build output size, with `.next/cache` excluded                                                                                                |
 | **Build cache**       | bytes                  | what Turbopack persisted into `.next/cache` compiling this lane                                                                               |
 | **Shipped structure** | bytes                  | the class-name machinery left in the SSR chunk                                                                                                |
@@ -116,8 +116,10 @@ scoreboard/         the Vite + React report
 | **Binding escape**    | verdict                | whether the lane compiles a value it has to evaluate to know                                                                                  |
 
 > [!IMPORTANT]
-> **A difference smaller than the standard deviation is noise.** Every average is reported
-> with its SD beside it, and the report is built so you can see that.
+> **Read the interval, not the difference alone.** A 95% interval that crosses zero is
+> inconclusive: the run could not tell which side of the control a lane falls on, which is
+> not the same as finding no difference. The SD beside an average is how much single builds
+> vary, not how well the average is known.
 
 ### How the numbers are taken
 
@@ -147,13 +149,25 @@ scoreboard/         the Vite + React report
   here, because a user would too
 - **Scale** asks what a bigger codebase costs. The cold build is a small app, where Next.js
   itself is most of the time, so it says little about a compiler's own speed. The sweep
-  generates component files, ten distinct styled definitions in each, and rebuilds the lane at
-  1 and 1,000 of them (300 as well when run locally). It reports the compile phase Next records
-  in `.next/trace`, over five rounds after a discarded one, and each lane's difference from the
-  control in the same round with a 95% interval. A per-file cost includes everything a file
-  goes through: handing it to a loader and back, parsing, the transform and the CSS it emits.
-  Every definition is rendered once, so the page grows with the sweep; that lands in the whole
-  build time, not in the compile. The files are deleted when the run ends
+  generates component files, ten styled definitions in each, and rebuilds the lane at 1 and
+  1,000 of them, over five rounds after a discarded one. The files are deleted when the run ends
+- **Two sets of values.** How often a declaration repeats is a property of the codebase, so the
+  sweep runs with two: the 10,000 definitions share sixteen paddings in _reused_ and 1,000 in
+  _varied_. Both are design values to show the effect of reuse, not figures taken from real
+  apps. Ten definitions repeat nothing either way, so the one-file build is shared. A padding
+  per definition is left out because of memory, and that hides something: with 10,000 of them
+  Devup UI's compile went from 3.5s to 22s and its build to 8.6GB on a laptop, one run each,
+  and a CI run that used them died in the warm-up
+- **Compile and whole build** are reported side by side, because each misses something. The
+  compile is the Turbopack phase Next records in `.next/trace`: it leaves out `panda codegen`,
+  the type check and the styles styled-components writes while the page is generated. The whole
+  build has all of those, plus a page that grows because every definition is rendered once.
+  Work done in the browser is in neither
+- **Per file** is the average cost over the control between 1 and 1,000 files, not a claim that
+  the cost is a straight line; `--counts=1,300,1000` shows the shape. It includes everything a
+  file goes through: handing it to a loader and back, parsing, the transform and the CSS it
+  emits. The control is not free either, since CSS Modules and vanilla-extract keep styles in a
+  second file per component, so a lane below the control does not mean its compiler costs nothing
 - **Bytes** are real file sizes summed recursively, not `du`, which rounds every file up to
   a disk block and overstates a tree of many small files
 - **Build cache** is kept apart from output size because it is not a proxy for it: the two
@@ -188,7 +202,7 @@ pnpm install       # one install at the root covers every lane and the scoreboar
 pnpm measure       # the full suite, exactly what CI runs
 # or one measurement at a time:
 pnpm bench                     # rounds = lanes + 1, first discarded
-pnpm bench:scale               # 1 / 300 / 1,000 component files
+pnpm bench:scale               # 1 / 1,000 component files, reused and varied values
 pnpm bench:binding             # what each lane does with a value it must evaluate
 pnpm structure --client        # class-name structure, server and client
 pnpm bench:ssr                 # server render time of the 1,000 instances
