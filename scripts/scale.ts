@@ -11,18 +11,35 @@ import { numberFromEnv, selectedLanes, type Lane } from "./lanes.ts";
 // is removed in finally, and again at startup in case a run was interrupted.
 // The folder is not gitignored: Tailwind skips ignored files when it scans.
 const laneList = selectedLanes();
-const defaultCounts = [1, 300, 1000];
+const defaultCounts = [1, 1000];
 const DEFINITIONS_PER_FILE = 10;
 const BUILD_TIMEOUT_MS = numberFromEnv("BENCHMARK_BUILD_TIMEOUT_MS", 10 * 60 * 1000);
 const ROUNDS = roundsFromArgs();
 const EMPTY_FIXTURE = "export default function ScaleFixture() {\n  return null;\n}\n";
 
-// Every definition gets its own padding, so N definitions emit N distinct
-// rules; with one shared value an atomic compiler folds them into two and the
-// sweep only sees the parse. --same keeps that shared value for a local look.
-const same = process.argv.includes("--same");
-const pad = (i) => (same ? "1px" : `${i + 1}px`);
-const twPad = (i) => (same ? "p-px" : `p-[${i + 1}px]`);
+// How often a value comes back is a property of the codebase, and a compiler
+// that merges equal declarations is only tested on it when some are equal. So
+// the sweep runs twice, cycling through few paddings and through many. Both
+// sizes are design values, not measured ones. A padding per definition, ten
+// thousand of them, took one lane past 8GB of memory, and the CI runner has 16.
+type ValueSet = "reused" | "varied";
+const VALUE_SETS: ValueSet[] = ["reused", "varied"];
+const DISTINCT_VALUES: Record<ValueSet, number> = { reused: 16, varied: 1000 };
+let valueSet: ValueSet = "varied";
+const pixels = (i) => (i % DISTINCT_VALUES[valueSet]) + 1;
+const pad = (i) => `${pixels(i)}px`;
+const twPad = (i) => `p-[${pixels(i)}px]`;
+
+function valueSetsFromArgs() {
+  const option = process.argv.find((arg) => arg.startsWith("--values="));
+  const raw = option ? option.slice("--values=".length) : process.env.BENCHMARK_SCALE_VALUES;
+  if (!raw) return VALUE_SETS;
+  const wanted = raw.split(",").map((value) => value.trim());
+  if (wanted.some((value) => !VALUE_SETS.includes(value as ValueSet))) {
+    throw new Error(`--values must be one or more of: ${VALUE_SETS.join(", ")}`);
+  }
+  return VALUE_SETS.filter((value) => wanted.includes(value));
+}
 
 function countsFromArgs() {
   const option = process.argv.find((arg) => arg.startsWith("--counts="));
@@ -193,7 +210,10 @@ function scaleVanillaExtract(file) {
 const entryPath = (lane: Lane) => path.join(lane.dir, "src/component/ScaleFixture.tsx");
 const scaleDir = (lane: Lane) => path.join(lane.dir, "src/component/scale");
 
-function writeFixture(lane: Lane, count: number) {
+type Point = { count: number; values: ValueSet };
+
+function writeFixture(lane: Lane, { count, values }: Point) {
+  valueSet = values;
   const dir = scaleDir(lane);
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
@@ -222,9 +242,9 @@ type Sample = {
   typecheckSeconds: number | null;
 };
 
-function buildOnce(lane: Lane, count: number): Sample {
-  writeFixture(lane, count);
-  const env = { ...process.env, ...lane.env, BENCHMARK_SCALE_COUNT: String(count) };
+function buildOnce(lane: Lane, point: Point): Sample {
+  writeFixture(lane, point);
+  const env = { ...process.env, ...lane.env, BENCHMARK_SCALE_COUNT: String(point.count) };
   const options = { cwd: lane.dir, env, stdio: "ignore", timeout: BUILD_TIMEOUT_MS } as const;
   execSync("npm run prebuild", options);
   const start = performance.now();
@@ -273,23 +293,64 @@ function formatDelta(delta: ReturnType<typeof pairedMs>, digits = 0) {
   return `${value} [${delta.ci95LowMs.toFixed(digits)}, ${delta.ci95HighMs.toFixed(digits)}]`;
 }
 
+// Position drifts a build: later in a round is a warmer machine. Rounds come in
+// pairs that run the lanes forwards and then backwards, so over a pair every
+// lane sits at the middle on average. An odd last round cannot be paired and
+// puts the control, which every difference is taken from, in the middle.
+function laneOrder(round: number): Lane[] {
+  const n = laneList.length;
+  const pairs = Math.floor(ROUNDS / 2);
+  const pair = Math.floor(round / 2);
+  const control = laneList.findIndex((lane) => lane.baseline);
+  const shift =
+    pair < pairs ? Math.floor((pair * n) / pairs) : (control - Math.floor(n / 2) + n) % n;
+  const order = [...laneList.slice(shift), ...laneList.slice(0, shift)];
+  return round % 2 ? order.reverse() : order;
+}
+
 function run() {
   const counts = [...new Set(countsFromArgs())].sort((a, b) => a - b);
+  const valueSets = valueSetsFromArgs();
   const control = laneList.find((lane) => lane.baseline)!;
-  const failures = new Map<string, { count: number; error: string }>();
-  const samples = new Map<string, Sample[]>();
-  const samplesOf = (lane: Lane, count: number) => samples.get(`${lane.name}/${count}`) ?? [];
-  const failed = (lane: Lane, count: number) =>
-    count >= (failures.get(lane.name)?.count ?? Infinity);
 
-  const attempt = (lane: Lane, count: number): Sample | null => {
-    if (failed(lane, count)) return null;
+  // A count too small to repeat a value generates the same files for both
+  // sets, so it is built once and stands for both.
+  const pointAt = (count: number, values: ValueSet): Point =>
+    count * DEFINITIONS_PER_FILE <= DISTINCT_VALUES.reused
+      ? { count, values: "varied" }
+      : { count, values };
+  const nameOf = (point: Point) => `${point.count} ${point.values}`;
+  const points = [
+    ...new Map(
+      counts
+        .flatMap((count) => valueSets.map((values) => pointAt(count, values)))
+        .map((point) => [nameOf(point), point]),
+    ).values(),
+  ];
+
+  const failures: { lane: Lane; point: Point; error: string }[] = [];
+  const samples = new Map<string, Sample[]>();
+  const orders: { points: string[]; lanes: string[] }[] = [];
+  const samplesOf = (lane: Lane, point: Point) =>
+    samples.get(`${lane.name}/${nameOf(point)}`) ?? [];
+  // A lane that failed is not tried again at that size or a larger one of the
+  // same set, and its other measurements stand.
+  const failed = (lane: Lane, { count, values }: Point) =>
+    failures.some(
+      (failure) =>
+        failure.lane === lane &&
+        failure.point.count <= count &&
+        nameOf(failure.point) === nameOf(pointAt(failure.point.count, values)),
+    );
+
+  const attempt = (lane: Lane, point: Point): Sample | null => {
+    if (failed(lane, point)) return null;
     try {
-      return buildOnce(lane, count);
+      return buildOnce(lane, point);
     } catch (error) {
       const reason = error instanceof Error ? error.message.split("\n")[0] : String(error);
-      failures.set(lane.name, { count, error: `at ${count} files: ${reason}` });
-      console.log(`${count}\t${lane.name}\tfailed — ${reason}`);
+      failures.push({ lane, point, error: `at ${nameOf(point)}: ${reason}` });
+      console.log(`${nameOf(point)}\t${lane.name}\tfailed — ${reason}`);
       if (lane.baseline) throw new Error(`The control lane (${lane.name}) failed to build.`);
       return null;
     }
@@ -297,23 +358,32 @@ function run() {
 
   removeFixtures();
   try {
-    // One discarded build per lane at every count: a warm-up at the smallest
+    // One discarded build per lane at every point: a warm-up at the smallest
     // alone left the larger ones slow in the first measured round.
     console.log("Warm-up");
-    for (const count of counts) for (const lane of laneList) attempt(lane, count);
+    for (const point of points) {
+      for (const lane of laneList) {
+        // Named before it is built: a build that takes the machine down with it
+        // leaves this as its only trace.
+        console.log(`${nameOf(point)}\t${lane.name}`);
+        attempt(lane, point);
+      }
+    }
 
     for (let round = 0; round < ROUNDS; round++) {
       console.log(`\nRound ${round + 1}/${ROUNDS}`);
-      const shift = Math.floor((round * laneList.length) / ROUNDS);
-      const rotated = [...laneList.slice(shift), ...laneList.slice(0, shift)];
-      const order = round % 2 ? rotated.reverse() : rotated;
-      for (const count of counts) {
-        for (const lane of order) {
-          const sample = attempt(lane, count);
+      const lanesNow = laneOrder(round);
+      // Sizes turn around too, on a different beat from the lanes, so neither
+      // end of the slope is always the later one.
+      const pointsNow = round % 4 === 1 || round % 4 === 2 ? [...points].reverse() : points;
+      orders.push({ points: pointsNow.map(nameOf), lanes: lanesNow.map((lane) => lane.name) });
+      for (const point of pointsNow) {
+        for (const lane of lanesNow) {
+          const sample = attempt(lane, point);
           if (!sample) continue;
-          samples.set(`${lane.name}/${count}`, [...samplesOf(lane, count), sample]);
+          samples.set(`${lane.name}/${nameOf(point)}`, [...samplesOf(lane, point), sample]);
           console.log(
-            `${count}\t${lane.name}\t${sample.buildSeconds.toFixed(3)}s` +
+            `${nameOf(point)}\t${lane.name}\t${sample.buildSeconds.toFixed(3)}s` +
               `\t(compile ${sample.compileSeconds?.toFixed(3) ?? "?"}s, types ${sample.typecheckSeconds?.toFixed(3) ?? "?"}s)`,
           );
         }
@@ -323,75 +393,88 @@ function run() {
     removeFixtures();
   }
 
-  const phase = (lane: Lane, count: number, key: keyof Sample) =>
-    samplesOf(lane, count).map((sample) => sample[key]);
+  const phase = (lane: Lane, point: Point, key: keyof Sample) =>
+    samplesOf(lane, point).map((sample) => sample[key]);
 
-  const rows = counts.flatMap((count) =>
-    laneList
-      .filter((lane) => !failed(lane, count))
-      .map((lane) => {
-        const overControl = (key: keyof Sample) =>
-          lane.baseline ? null : pairedMs(phase(lane, count, key), phase(control, count, key));
-        return {
-          count,
-          project: lane.name,
-          label: lane.label,
-          buildSeconds: median(phase(lane, count, "buildSeconds")),
-          compileSeconds: median(phase(lane, count, "compileSeconds")),
-          typecheckSeconds: median(phase(lane, count, "typecheckSeconds")),
-          compileOverControl: overControl("compileSeconds"),
-          buildOverControl: overControl("buildSeconds"),
-          samples: samplesOf(lane, count),
-        };
-      }),
+  // Every set gets a row at every count, so a reader never has to know which
+  // points were shared.
+  const rows = valueSets.flatMap((values) =>
+    counts.flatMap((count) => {
+      const point = pointAt(count, values);
+      return laneList
+        .filter((lane) => !failed(lane, point))
+        .map((lane) => {
+          const overControl = (key: keyof Sample) =>
+            lane.baseline ? null : pairedMs(phase(lane, point, key), phase(control, point, key));
+          return {
+            count,
+            values,
+            project: lane.name,
+            label: lane.label,
+            buildSeconds: median(phase(lane, point, "buildSeconds")),
+            compileSeconds: median(phase(lane, point, "compileSeconds")),
+            typecheckSeconds: median(phase(lane, point, "typecheckSeconds")),
+            compileOverControl: overControl("compileSeconds"),
+            buildOverControl: overControl("buildSeconds"),
+            samples: samplesOf(lane, point),
+          };
+        });
+    }),
   );
 
-  // What one more file adds to the compile, beyond what it adds to the
-  // control's, taken per round from the smallest count to the largest.
+  // What a file adds beyond what it adds to the control's build, taken per
+  // round and averaged from the smallest count to the largest. Two ends cannot
+  // say whether the cost in between is a straight line.
   const first = counts[0];
   const last = counts[counts.length - 1];
-  const perFile = (lane: Lane) => {
-    const from = phase(lane, first, "compileSeconds");
-    return phase(lane, last, "compileSeconds").map((seconds, round) =>
-      seconds === null || from[round] === null ? null : (seconds - from[round]) / (last - first),
-    );
-  };
   const slopes =
     counts.length < 2
       ? []
-      : laneList
-          .filter((lane) => !failed(lane, last))
-          .map((lane) => {
-            const typical = median(perFile(lane));
-            return {
+      : valueSets.flatMap((values) => {
+          const from = pointAt(first, values);
+          const to = pointAt(last, values);
+          const perFile = (lane: Lane, key: keyof Sample) => {
+            const start = phase(lane, from, key);
+            return phase(lane, to, key).map((seconds, round) =>
+              seconds === null || start[round] === null
+                ? null
+                : (seconds - start[round]) / (last - first),
+            );
+          };
+          const overControl = (lane: Lane, key: keyof Sample) =>
+            lane.baseline ? null : pairedMs(perFile(lane, key), perFile(control, key));
+          return laneList
+            .filter((lane) => !failed(lane, from) && !failed(lane, to))
+            .map((lane) => ({
+              values,
               project: lane.name,
               label: lane.label,
-              compileMsPerFile: typical === null ? null : typical * 1000,
-              overControl: lane.baseline ? null : pairedMs(perFile(lane), perFile(control)),
-            };
-          });
+              compileMsPerFileOverControl: overControl(lane, "compileSeconds"),
+              buildMsPerFileOverControl: overControl(lane, "buildSeconds"),
+            }));
+        });
 
-  console.log(`\n📈 Component files, ${DEFINITIONS_PER_FILE} distinct definitions each`);
+  console.log(`\n📈 Component files, ${DEFINITIONS_PER_FILE} definitions each`);
   console.table(
     rows.map((row) => ({
+      values: row.values,
       files: row.count,
       lane: row.label,
       "compile (s)": row.compileSeconds?.toFixed(3) ?? "—",
-      "compile over control (ms)": formatDelta(row.compileOverControl),
-      "types (s)": row.typecheckSeconds?.toFixed(3) ?? "—",
+      "over control (ms)": formatDelta(row.compileOverControl),
       "build (s)": row.buildSeconds.toFixed(3),
+      "build over control (ms)": formatDelta(row.buildOverControl),
     })),
   );
   console.table(
-    Object.fromEntries(
-      slopes.map((slope) => [
-        slope.label,
-        {
-          "compile ms / file": slope.compileMsPerFile?.toFixed(3) ?? "—",
-          "over control": slope.overControl ? formatDelta(slope.overControl, 3) : "—",
-        },
-      ]),
-    ),
+    slopes
+      .filter((slope) => slope.project !== control.name)
+      .map((slope) => ({
+        values: slope.values,
+        lane: slope.label,
+        "compile ms/file over control": formatDelta(slope.compileMsPerFileOverControl, 3),
+        "build ms/file over control": formatDelta(slope.buildMsPerFileOverControl, 3),
+      })),
   );
   console.log(
     `Medians of ${ROUNDS} rounds; a cost over the control is the mean of its per-round ` +
@@ -400,21 +483,24 @@ function run() {
 
   updateResults({
     scale: {
-      status: failures.size ? "partial" : "complete",
+      status: failures.length ? "partial" : "complete",
       unit: "files",
       definitionsPerFile: DEFINITIONS_PER_FILE,
+      valueSets,
+      distinctValues: DISTINCT_VALUES,
       rounds: ROUNDS,
+      orders,
       counts,
       measurements: rows,
       slopes,
-      failures: [...failures].map(([project, { error }]) => ({ project, error })),
+      failures: failures.map(({ lane, error }) => ({ project: lane.name, error })),
     },
   });
   console.log("\n💾 Wrote scoreboard/public/latest.json");
 
-  if (failures.size) {
-    console.error(`\n❌ ${failures.size} lane(s) failed the scale sweep:`);
-    for (const [project, { error }] of failures) console.error(`   ${project}: ${error}`);
+  if (failures.length) {
+    console.error(`\n❌ ${failures.length} failure(s) in the scale sweep:`);
+    for (const { lane, error } of failures) console.error(`   ${lane.name}: ${error}`);
     process.exitCode = 1;
   }
 }
