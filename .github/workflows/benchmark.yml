@@ -12,10 +12,10 @@ on:
         required: false
         default: ""
       scale_counts:
-        description: Distinct styled definitions to sweep, comma separated.
+        description: Component files to sweep, comma separated.
         type: string
         required: false
-        default: "1,500,1000"
+        default: "1,1000"
       lanes:
         description: Restrict to these lanes (comma separated); the control lane is always included.
         type: string
@@ -49,11 +49,10 @@ concurrency:
 
 env:
   # Left empty so the harness picks its own default, which is one round per
-  # lane (two for an odd lane count) plus a discarded warm-up. Anything smaller
-  # stops the Williams design from putting every lane in every position, and
-  # behind every other lane, exactly once.
+  # lane plus a discarded warm-up. Anything smaller stops the Williams design
+  # from putting every lane in every position exactly once.
   BENCHMARK_ITERATIONS: ${{ github.event.inputs.iterations || '' }}
-  BENCHMARK_SCALE_COUNTS: ${{ github.event.inputs.scale_counts || '1,500,1000' }}
+  BENCHMARK_SCALE_COUNTS: ${{ github.event.inputs.scale_counts || '1,1000' }}
   BENCHMARK_LANES: ${{ github.event.inputs.lanes || '' }}
   NEXT_TELEMETRY_DISABLED: "1"
 
@@ -100,7 +99,7 @@ jobs:
         shell: bash
         run: set -o pipefail && pnpm fixture 2>&1 | tee fixture.log
 
-      - name: Distinct-definition scale sweep
+      - name: Component-file scale sweep
         id: scale
         continue-on-error: true
         shell: bash
