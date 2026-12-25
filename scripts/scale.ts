@@ -5,14 +5,19 @@ import { performance } from "perf_hooks";
 import { updateResults } from "./results.ts";
 import { numberFromEnv, selectedLanes, type Lane } from "./lanes.ts";
 
-// This fixture changes the number of distinct styling definitions, not the
-// number of rendered instances in the main benchmark. The generated source is
-// restored in finally so running this command never leaves the worktree dirty.
+// This fixture changes the number of component files, each holding a fixed
+// number of distinct styling definitions, not the number of rendered instances
+// in the main benchmark. The files live in one generated folder per lane that
+// is removed in finally, and again at startup in case a run was interrupted.
+// The folder is not gitignored: Tailwind skips ignored files when it scans.
 const laneList = selectedLanes();
-const defaultCounts = [1, 500, 1000];
+const defaultCounts = [1, 300, 1000];
+const DEFINITIONS_PER_FILE = 10;
 const BUILD_TIMEOUT_MS = numberFromEnv("BENCHMARK_BUILD_TIMEOUT_MS", 10 * 60 * 1000);
+const ROUNDS = roundsFromArgs();
+const EMPTY_FIXTURE = "export default function ScaleFixture() {\n  return null;\n}\n";
 
-// Every definition gets its own padding, so a count of N emits N distinct
+// Every definition gets its own padding, so N definitions emit N distinct
 // rules; with one shared value an atomic compiler folds them into two and the
 // sweep only sees the parse. --same keeps that shared value for a local look.
 const same = process.argv.includes("--same");
@@ -28,23 +33,42 @@ function countsFromArgs() {
   return counts;
 }
 
-// Every kind renders each definition through its own JSX component, styled
-// ones included: about a second per thousand definitions of the type check is
-// the JSX itself, and a fixture without it would be credited for not having it.
-// Next prints how long its compile and type check took. They are read off the
-// build log rather than timed separately, so the split costs no extra build;
-// null when a build does not print the phase (a lane without TypeScript).
-function phaseSeconds(log: string, pattern: RegExp): number | null {
-  const match = log.match(pattern);
-  if (!match) return null;
-  const value = Number(match[1]);
-  return match[2] === "ms" ? value / 1000 : value;
+function roundsFromArgs() {
+  const option = process.argv.find((arg) => arg.startsWith("--rounds="));
+  if (!option) return numberFromEnv("BENCHMARK_SCALE_ROUNDS", 5);
+  const rounds = Number(option.slice("--rounds=".length));
+  if (!Number.isInteger(rounds) || rounds <= 0) {
+    throw new Error("--rounds must be a positive integer");
+  }
+  return rounds;
 }
 
-function scaleSource(kind, count) {
+// Next records how long each phase of a build took in `.next/trace`, in
+// microseconds. The build log carries the same numbers but rounds them to a
+// tenth of a second above two seconds. Null when a build has no such phase (a
+// lane without TypeScript).
+function phaseSeconds(lane: Lane, phase: string): number | null {
+  const file = path.join(lane.dir, ".next", "trace");
+  if (!fs.existsSync(file)) return null;
+  const spans = fs
+    .readFileSync(file, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .flatMap((line) => JSON.parse(line));
+  const span = spans.find((entry) => entry.name === phase);
+  return span ? span.duration / 1e6 : null;
+}
+
+const definitionIndexes = (file) =>
+  Array.from({ length: DEFINITIONS_PER_FILE }, (_, i) => file * DEFINITIONS_PER_FILE + i);
+
+// Every kind renders each definition through its own JSX component, styled
+// ones included: part of the type check is the JSX itself, and a fixture
+// without it would be credited for not having it.
+function scaleSource(kind, file) {
   const definitions = [];
 
-  for (let i = 0; i < count; i++) {
+  for (const i of definitionIndexes(file)) {
     if (kind === "css-modules") {
       definitions.push(
         `const Scale${i} = () => <div className={styles.item${i}}>Scale fixture</div>;`,
@@ -103,9 +127,9 @@ function scaleSource(kind, count) {
   }
 
   const imports = {
-    "css-modules": 'import styles from "./Scale.module.css";',
-    "vanilla-extract": 'import * as styles from "./Scale.css";',
-    panda: 'import { css } from "../../styled-system/css";',
+    "css-modules": `import styles from "./Scale${file}.module.css";`,
+    "vanilla-extract": `import * as styles from "./Scale${file}.css";`,
+    panda: 'import { css } from "../../../styled-system/css";',
     plumeria: 'import * as css from "@plumeria/core";',
     "plumeria-styled": 'import { styled } from "@plumeria/react";',
     stylex: 'import * as stylex from "@stylexjs/stylex";',
@@ -125,242 +149,272 @@ function scaleSource(kind, count) {
     );
   }
 
-  const componentNames = Array.from({ length: count }, (_, i) => `Scale${i}`).join(", ");
-  return `${imports[kind]}\n\n${definitions.join("\n\n")}\n\nconst components = [${componentNames}];\n\nexport default function ScaleFixture() {\n  return (\n    <>\n      {components.map((Component, i) => (\n        <Component key={i} />\n      ))}\n    </>\n  );\n}\n${kind === "zyzz" ? zyzzNamespace(count) : ""}`;
+  const names = definitionIndexes(file).map((i) => `Scale${i}`);
+  return `${imports[kind]}\n\n${definitions.join("\n\n")}\n\n${renderAll(`ScaleFile${file}`, names)}${kind === "zyzz" ? zyzzNamespace(file) : ""}`;
+}
+
+function renderAll(name, components) {
+  return `const components = [${components.join(", ")}];\n\nexport default function ${name}() {\n  return (\n    <>\n      {components.map((Component, i) => (\n        <Component key={i} />\n      ))}\n    </>\n  );\n}\n`;
+}
+
+function entrySource(count) {
+  const names = Array.from({ length: count }, (_, file) => `ScaleFile${file}`);
+  const imports = names.map((name, file) => `import ${name} from "./scale/Scale${file}";`);
+  return `${imports.join("\n")}\n\n${renderAll("ScaleFixture", names)}`;
 }
 
 // Zyzz keeps a file's definitions in one `namespace styles` at the bottom, so
 // its sweep writes them there rather than beside each component.
-function zyzzNamespace(count) {
-  const members = Array.from(
-    { length: count },
-    (_, i) => `  export const item${i} = style({ display: "inline-block", padding: "${pad(i)}" });`,
-  ).join("\n");
+function zyzzNamespace(file) {
+  const members = definitionIndexes(file)
+    .map(
+      (i) => `  export const item${i} = style({ display: "inline-block", padding: "${pad(i)}" });`,
+    )
+    .join("\n");
   return `\nnamespace styles {\n${members}\n}\n`;
 }
 
-function scaleCss(count) {
-  return Array.from(
-    { length: count },
-    (_, i) => `.item${i} { display: inline-block; padding: ${pad(i)}; }`,
-  ).join("\n");
+function scaleCss(file) {
+  return definitionIndexes(file)
+    .map((i) => `.item${i} { display: inline-block; padding: ${pad(i)}; }`)
+    .join("\n");
 }
 
 // vanilla-extract evaluates its styles in a separate `.css.ts` module, so the
 // sweep has to write two files for this lane the way it already does for CSS
 // Modules -- the definitions cannot live in the component file.
-function scaleVanillaExtract(count) {
-  const definitions = Array.from(
-    { length: count },
-    (_, i) => `export const item${i} = style({ display: "inline-block", padding: "${pad(i)}" });`,
-  ).join("\n");
+function scaleVanillaExtract(file) {
+  const definitions = definitionIndexes(file)
+    .map((i) => `export const item${i} = style({ display: "inline-block", padding: "${pad(i)}" });`)
+    .join("\n");
   return `import { style } from "@vanilla-extract/css";\n\n${definitions}\n`;
 }
 
-function fixtureFiles(lane: Lane) {
-  const files = [
-    {
-      path: path.join(lane.dir, "src/component/ScaleFixture.tsx"),
-      generate: (count) => scaleSource(lane.scaleKind, count),
-    },
-  ];
-  if (lane.scaleKind === "css-modules") {
-    files.push({
-      path: path.join(lane.dir, "src/component/Scale.module.css"),
-      generate: scaleCss,
-    });
-  }
-  if (lane.scaleKind === "vanilla-extract") {
-    files.push({
-      path: path.join(lane.dir, "src/component/Scale.css.ts"),
-      generate: scaleVanillaExtract,
-    });
-  }
-  return files;
-}
+const entryPath = (lane: Lane) => path.join(lane.dir, "src/component/ScaleFixture.tsx");
+const scaleDir = (lane: Lane) => path.join(lane.dir, "src/component/scale");
 
-function fileSnapshot(files) {
-  return new Map(
-    files.map(({ path: filePath }) => [
-      filePath,
-      fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : null,
-    ]),
-  );
-}
-
-function restore(snapshot) {
-  for (const [filePath, source] of snapshot) {
-    if (source === null) {
-      if (fs.existsSync(filePath)) fs.rmSync(filePath);
-    } else {
-      fs.writeFileSync(filePath, source);
+function writeFixture(lane: Lane, count: number) {
+  const dir = scaleDir(lane);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  for (let file = 0; file < count; file++) {
+    fs.writeFileSync(path.join(dir, `Scale${file}.tsx`), scaleSource(lane.scaleKind, file));
+    if (lane.scaleKind === "css-modules") {
+      fs.writeFileSync(path.join(dir, `Scale${file}.module.css`), scaleCss(file));
+    }
+    if (lane.scaleKind === "vanilla-extract") {
+      fs.writeFileSync(path.join(dir, `Scale${file}.css.ts`), scaleVanillaExtract(file));
     }
   }
+  fs.writeFileSync(entryPath(lane), entrySource(count));
 }
 
-type ScaleRow = {
-  count: number;
-  project: string;
-  label: string;
+function removeFixtures() {
+  for (const lane of laneList) {
+    fs.rmSync(scaleDir(lane), { recursive: true, force: true });
+    fs.writeFileSync(entryPath(lane), EMPTY_FIXTURE);
+  }
+}
+
+type Sample = {
   buildSeconds: number;
   compileSeconds: number | null;
   typecheckSeconds: number | null;
 };
 
-function slopesFrom(rows: ScaleRow[], counts: number[]) {
-  const ordered = [...counts].sort((a, b) => a - b);
-  const projects = [...new Map(rows.map((row) => [row.project, row.label])).entries()];
-  const controlName = laneList.find((lane) => lane.baseline)?.name;
-
-  const perDefinition = (project: string) => {
-    const points = ordered
-      .map((count) => rows.find((row) => row.project === project && row.count === count))
-      .filter(Boolean);
-    if (points.length < 2) return null;
-
-    const first = points[0];
-    const last = points[points.length - 1];
-    const segments = points.slice(1).map((point, index) => ({
-      from: points[index].count,
-      to: point.count,
-      msPerDefinition:
-        ((point.buildSeconds - points[index].buildSeconds) * 1000) /
-        (point.count - points[index].count),
-    }));
-    return {
-      msPerDefinition:
-        ((last.buildSeconds - first.buildSeconds) * 1000) / (last.count - first.count),
-      segments,
-    };
+function buildOnce(lane: Lane, count: number): Sample {
+  writeFixture(lane, count);
+  const env = { ...process.env, ...lane.env, BENCHMARK_SCALE_COUNT: String(count) };
+  const options = { cwd: lane.dir, env, stdio: "ignore", timeout: BUILD_TIMEOUT_MS } as const;
+  execSync("npm run prebuild", options);
+  const start = performance.now();
+  execSync("npm run build", options);
+  return {
+    buildSeconds: (performance.now() - start) / 1000,
+    compileSeconds: phaseSeconds(lane, "run-turbopack"),
+    typecheckSeconds: phaseSeconds(lane, "run-typescript"),
   };
+}
 
-  const control = controlName ? perDefinition(controlName) : null;
+const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
 
-  // The sweep takes one build per point, so there is no interval to test a
-  // per-definition cost against. The control's own segments disagree by some
-  // amount purely from run-to-run wobble, and that disagreement is the only
-  // noise estimate this measurement contains. It is reported as a number rather
-  // than resolved into a verdict here: the threshold belongs to whoever is
-  // reading, and moving it must not mean measuring again.
-  const controlSpread = control
-    ? Math.max(...control.segments.map((segment) => segment.msPerDefinition)) -
-      Math.min(...control.segments.map((segment) => segment.msPerDefinition))
-    : null;
+function median(xs: (number | null)[]): number | null {
+  if (!xs.length || xs.some((x) => x === null)) return null;
+  const s = [...xs].sort((a, b) => a - b);
+  const mid = s.length >> 1;
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
 
-  return projects.flatMap(([project, label]) => {
-    const slope = perDefinition(project);
-    if (!slope) return [];
-    const overControl =
-      control && project !== controlName ? slope.msPerDefinition - control.msPerDefinition : null;
-    return [
-      {
-        project,
-        label,
-        msPerDefinition: slope.msPerDefinition,
-        msPerDefinitionOverControl: overControl,
-        controlSpreadMsPerDefinition: controlSpread,
-        segments: slope.segments,
-      },
-    ];
-  });
+// Two-sided 95% Student t, by degrees of freedom. A bootstrap over five rounds
+// can only recombine those five values and comes out too narrow.
+const T95 = [12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228];
+
+// Each round builds the control and the lane at the same count minutes apart,
+// so their difference drops whatever drifted between rounds.
+function pairedMs(lane: (number | null)[], control: (number | null)[]) {
+  if (lane.length !== control.length || !lane.length) return null;
+  if ([...lane, ...control].some((x) => x === null)) return null;
+  const deltas = lane.map((value, round) => (value - control[round]) * 1000);
+  const deltaMs = mean(deltas);
+  if (deltas.length < 2) return { deltaMs, ci95LowMs: null, ci95HighMs: null, significant: null };
+
+  const variance =
+    deltas.reduce((sum, delta) => sum + (delta - deltaMs) ** 2, 0) / (deltas.length - 1);
+  const margin = (T95[deltas.length - 2] ?? 2.228) * Math.sqrt(variance / deltas.length);
+  const ci95LowMs = deltaMs - margin;
+  const ci95HighMs = deltaMs + margin;
+  return { deltaMs, ci95LowMs, ci95HighMs, significant: ci95LowMs > 0 || ci95HighMs < 0 };
+}
+
+function formatDelta(delta: ReturnType<typeof pairedMs>, digits = 0) {
+  if (!delta) return "—";
+  const value = delta.deltaMs.toFixed(digits);
+  if (delta.ci95LowMs === null) return value;
+  return `${value} [${delta.ci95LowMs.toFixed(digits)}, ${delta.ci95HighMs.toFixed(digits)}]`;
 }
 
 function run() {
-  const counts = countsFromArgs();
-  const allFiles = laneList.flatMap(fixtureFiles);
-  const snapshot = fileSnapshot(allFiles);
-  const failures = new Map<string, string>();
-  const rows = [];
+  const counts = [...new Set(countsFromArgs())].sort((a, b) => a - b);
+  const control = laneList.find((lane) => lane.baseline)!;
+  const failures = new Map<string, { count: number; error: string }>();
+  const samples = new Map<string, Sample[]>();
+  const samplesOf = (lane: Lane, count: number) => samples.get(`${lane.name}/${count}`) ?? [];
+  const failed = (lane: Lane, count: number) =>
+    count >= (failures.get(lane.name)?.count ?? Infinity);
 
+  const attempt = (lane: Lane, count: number): Sample | null => {
+    if (failed(lane, count)) return null;
+    try {
+      return buildOnce(lane, count);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message.split("\n")[0] : String(error);
+      failures.set(lane.name, { count, error: `at ${count} files: ${reason}` });
+      console.log(`${count}\t${lane.name}\tfailed — ${reason}`);
+      if (lane.baseline) throw new Error(`The control lane (${lane.name}) failed to build.`);
+      return null;
+    }
+  };
+
+  removeFixtures();
   try {
-    for (const count of counts) {
-      for (const lane of laneList) {
-        // A lane that already failed at a smaller count is not retried: the
-        // sweep is monotonic, and one broken lane must not cost the run the
-        // measurements the others can still produce.
-        if (failures.has(lane.name)) continue;
+    // One discarded build per lane at every count: a warm-up at the smallest
+    // alone left the larger ones slow in the first measured round.
+    console.log("Warm-up");
+    for (const count of counts) for (const lane of laneList) attempt(lane, count);
 
-        for (const file of fixtureFiles(lane)) {
-          fs.writeFileSync(file.path, file.generate(count));
-        }
-
-        const env = { ...process.env, ...lane.env, BENCHMARK_SCALE_COUNT: String(count) };
-        try {
-          execSync("npm run prebuild", {
-            cwd: lane.dir,
-            env,
-            stdio: "ignore",
-            timeout: BUILD_TIMEOUT_MS,
-          });
-          const start = performance.now();
-          const log = execSync("npm run build 2>&1", {
-            cwd: lane.dir,
-            env,
-            encoding: "utf8",
-            maxBuffer: 64 * 1024 * 1024,
-            timeout: BUILD_TIMEOUT_MS,
-          });
-          const seconds = (performance.now() - start) / 1000;
-          const compileSeconds = phaseSeconds(log, /Compiled successfully in ([\d.]+)(ms|s)\b/);
-          const typecheckSeconds = phaseSeconds(log, /Finished TypeScript in ([\d.]+)(ms|s)\b/);
-          rows.push({
-            count,
-            project: lane.name,
-            label: lane.label,
-            buildSeconds: seconds,
-            compileSeconds,
-            typecheckSeconds,
-          });
+    for (let round = 0; round < ROUNDS; round++) {
+      console.log(`\nRound ${round + 1}/${ROUNDS}`);
+      const shift = Math.floor((round * laneList.length) / ROUNDS);
+      const rotated = [...laneList.slice(shift), ...laneList.slice(0, shift)];
+      const order = round % 2 ? rotated.reverse() : rotated;
+      for (const count of counts) {
+        for (const lane of order) {
+          const sample = attempt(lane, count);
+          if (!sample) continue;
+          samples.set(`${lane.name}/${count}`, [...samplesOf(lane, count), sample]);
           console.log(
-            `${count}\t${lane.name}\t${seconds.toFixed(3)}s` +
-              `\t(compile ${compileSeconds?.toFixed(2) ?? "?"}s, types ${typecheckSeconds?.toFixed(2) ?? "?"}s)`,
+            `${count}\t${lane.name}\t${sample.buildSeconds.toFixed(3)}s` +
+              `\t(compile ${sample.compileSeconds?.toFixed(3) ?? "?"}s, types ${sample.typecheckSeconds?.toFixed(3) ?? "?"}s)`,
           );
-        } catch (error) {
-          const reason = error instanceof Error ? error.message.split("\n")[0] : String(error);
-          failures.set(lane.name, `at count ${count}: ${reason}`);
-          console.log(`${count}\t${lane.name}\tfailed — ${reason}`);
         }
       }
     }
   } finally {
-    restore(snapshot);
+    removeFixtures();
   }
 
-  const slopes = slopesFrom(rows, counts);
+  const phase = (lane: Lane, count: number, key: keyof Sample) =>
+    samplesOf(lane, count).map((sample) => sample[key]);
 
-  console.log("\n📈 Distinct styled component scale");
-  console.table(rows);
+  const rows = counts.flatMap((count) =>
+    laneList
+      .filter((lane) => !failed(lane, count))
+      .map((lane) => {
+        const overControl = (key: keyof Sample) =>
+          lane.baseline ? null : pairedMs(phase(lane, count, key), phase(control, count, key));
+        return {
+          count,
+          project: lane.name,
+          label: lane.label,
+          buildSeconds: median(phase(lane, count, "buildSeconds")),
+          compileSeconds: median(phase(lane, count, "compileSeconds")),
+          typecheckSeconds: median(phase(lane, count, "typecheckSeconds")),
+          compileOverControl: overControl("compileSeconds"),
+          buildOverControl: overControl("buildSeconds"),
+          samples: samplesOf(lane, count),
+        };
+      }),
+  );
+
+  // What one more file adds to the compile, beyond what it adds to the
+  // control's, taken per round from the smallest count to the largest.
+  const first = counts[0];
+  const last = counts[counts.length - 1];
+  const perFile = (lane: Lane) => {
+    const from = phase(lane, first, "compileSeconds");
+    return phase(lane, last, "compileSeconds").map((seconds, round) =>
+      seconds === null || from[round] === null ? null : (seconds - from[round]) / (last - first),
+    );
+  };
+  const slopes =
+    counts.length < 2
+      ? []
+      : laneList
+          .filter((lane) => !failed(lane, last))
+          .map((lane) => {
+            const typical = median(perFile(lane));
+            return {
+              project: lane.name,
+              label: lane.label,
+              compileMsPerFile: typical === null ? null : typical * 1000,
+              overControl: lane.baseline ? null : pairedMs(perFile(lane), perFile(control)),
+            };
+          });
+
+  console.log(`\n📈 Component files, ${DEFINITIONS_PER_FILE} distinct definitions each`);
+  console.table(
+    rows.map((row) => ({
+      files: row.count,
+      lane: row.label,
+      "compile (s)": row.compileSeconds?.toFixed(3) ?? "—",
+      "compile over control (ms)": formatDelta(row.compileOverControl),
+      "types (s)": row.typecheckSeconds?.toFixed(3) ?? "—",
+      "build (s)": row.buildSeconds.toFixed(3),
+    })),
+  );
   console.table(
     Object.fromEntries(
       slopes.map((slope) => [
         slope.label,
         {
-          "ms / definition": slope.msPerDefinition.toFixed(3),
-          "over control": slope.msPerDefinitionOverControl?.toFixed(3) ?? "control",
+          "compile ms / file": slope.compileMsPerFile?.toFixed(3) ?? "—",
+          "over control": slope.overControl ? formatDelta(slope.overControl, 3) : "—",
         },
       ]),
     ),
   );
   console.log(
-    "One build per lane per count, so these slopes carry no interval. Compare a cost over the " +
-      "control against the control's own segment spread, which is the only noise this " +
-      "measurement contains.",
+    `Medians of ${ROUNDS} rounds; a cost over the control is the mean of its per-round ` +
+      "differences, with a 95% interval.",
   );
 
   updateResults({
     scale: {
       status: failures.size ? "partial" : "complete",
+      unit: "files",
+      definitionsPerFile: DEFINITIONS_PER_FILE,
+      rounds: ROUNDS,
       counts,
       measurements: rows,
       slopes,
-      failures: [...failures].map(([project, error]) => ({ project, error })),
+      failures: [...failures].map(([project, { error }]) => ({ project, error })),
     },
   });
   console.log("\n💾 Wrote scoreboard/public/latest.json");
 
   if (failures.size) {
     console.error(`\n❌ ${failures.size} lane(s) failed the scale sweep:`);
-    for (const [project, error] of failures) console.error(`   ${project}: ${error}`);
+    for (const [project, { error }] of failures) console.error(`   ${project}: ${error}`);
     process.exitCode = 1;
   }
 }
