@@ -43,9 +43,16 @@ export type ScaleMeasurement = {
   project: string;
   label: string;
   buildSeconds: number;
-  // Read off Next's build log; absent in results recorded before the split.
+  // As Next reports them; absent in results recorded before the split.
   compileSeconds?: number | null;
   typecheckSeconds?: number | null;
+  // Absent from results that built each count once.
+  compileOverControl?: {
+    deltaMs: number;
+    ci95LowMs: number | null;
+    ci95HighMs: number | null;
+    significant: boolean | null;
+  } | null;
 };
 
 export type StructureMeasurement = {
@@ -117,6 +124,11 @@ export type BenchmarkData = {
   scale?: {
     status: string;
     counts: number[];
+    // Absent from results that counted definitions in one file; deploy.yml can
+    // redeploy from such a run's artifact.
+    unit?: "files";
+    definitionsPerFile?: number;
+    rounds?: number;
     measurements: ScaleMeasurement[];
     failures?: LaneFailure[];
   };
