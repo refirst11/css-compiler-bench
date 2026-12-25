@@ -325,10 +325,15 @@ function ScaleChart({
     ).entries(),
   ];
   const counts = [...data.counts].sort((a, b) => a - b);
-  const seconds = data.measurements.map((item) => item.buildSeconds);
-  const slowest = Math.max(...seconds);
+  // A sweep over files plots the compile, the phase a library's compiler runs
+  // in. Older results swept definitions in one file and plot the whole build.
+  const files = data.unit === "files";
+  const unit = files ? "files" : "definitions";
+  const plotted = (item: (typeof data.measurements)[number]) =>
+    files ? (item.compileSeconds ?? item.buildSeconds) : item.buildSeconds;
+  const slowest = Math.max(...data.measurements.map(plotted));
 
-  // The scale starts at zero, so a line's height is its whole build time and a
+  // The scale starts at zero, so a line's height is its whole time and a
   // lane that starts high is seen to. Gridlines on round seconds, at most six
   // gaps, up to the first one above the slowest build.
   const tickStep = [1, 2, 5, 10].find((step) => Math.ceil(slowest / step) <= 6) ?? 10;
@@ -353,9 +358,7 @@ function ScaleChart({
     if (counts.length < 2) return (padLeft + width - padRight) / 2;
     const span = counts[counts.length - 1] - counts[0];
     return (
-      padLeft +
-      inset +
-      ((count - counts[0]) / span) * (width - padLeft - padRight - 2 * inset)
+      padLeft + inset + ((count - counts[0]) / span) * (width - padLeft - padRight - 2 * inset)
     );
   };
   const y = (value: number) =>
@@ -377,10 +380,17 @@ function ScaleChart({
         const controlAt = (count: number) =>
           data.measurements.find((item) => item.project === control && item.count === count);
         const overControl = (item: (typeof points)[number]) => {
+          const signed = (value: number) =>
+            `${value >= 0 ? "+" : "−"}${Math.abs(value).toFixed(2)}`;
+          const paired = item.compileOverControl;
+          if (paired) {
+            const delta = `${signed(paired.deltaMs / 1000)} s`;
+            if (paired.ci95LowMs === null || paired.ci95HighMs === null) return delta;
+            const interval = `95% interval ${signed(paired.ci95LowMs / 1000)} to ${signed(paired.ci95HighMs / 1000)} s`;
+            return <span title={interval}>{paired.significant ? delta : <s>{delta}</s>}</span>;
+          }
           const base = controlAt(item.count);
-          if (!base) return "—";
-          const delta = item.buildSeconds - base.buildSeconds;
-          return `${delta >= 0 ? "+" : "−"}${Math.abs(delta).toFixed(2)} s`;
+          return base ? `${signed(plotted(item) - plotted(base))} s` : "—";
         };
         return (
           <figure className="scale-panel" key={project}>
@@ -388,7 +398,7 @@ function ScaleChart({
             <svg
               viewBox={`0 0 ${width} ${height}`}
               role="img"
-              aria-label={`${label}: build time across ${counts.join(", ")} distinct definitions`}
+              aria-label={`${label}: ${files ? "compile" : "build"} time across ${counts.join(", ")} ${unit}`}
             >
               {ticks.map((tick) => (
                 <g key={tick}>
@@ -414,7 +424,7 @@ function ScaleChart({
               {project !== control ? (
                 <polyline
                   points={series(control)
-                    .map((item) => `${x(item.count)},${y(item.buildSeconds)}`)
+                    .map((item) => `${x(item.count)},${y(plotted(item))}`)
                     .join(" ")}
                   fill="none"
                   className="scale-line-control"
@@ -424,7 +434,7 @@ function ScaleChart({
                 />
               ) : null}
               <polyline
-                points={points.map((item) => `${x(item.count)},${y(item.buildSeconds)}`).join(" ")}
+                points={points.map((item) => `${x(item.count)},${y(plotted(item))}`).join(" ")}
                 fill="none"
                 className="scale-line"
                 strokeLinecap="round"
@@ -435,11 +445,11 @@ function ScaleChart({
                 <circle
                   key={item.count}
                   cx={x(item.count)}
-                  cy={y(item.buildSeconds)}
+                  cy={y(plotted(item))}
                   r="4"
                   className="scale-dot"
                 >
-                  <title>{`${item.count} definitions — ${formatSeconds(item.buildSeconds)}`}</title>
+                  <title>{`${item.count} ${unit} — ${formatSeconds(plotted(item))}`}</title>
                 </circle>
               ))}
               {counts.map((count) => (
@@ -460,21 +470,23 @@ function ScaleChart({
                 <thead>
                   <tr>
                     <td />
-                    <th scope="col">{first.count} defs</th>
-                    <th scope="col">{last.count} defs</th>
+                    <th scope="col">
+                      {first.count} {!files ? "defs" : first.count === 1 ? "file" : "files"}
+                    </th>
+                    <th scope="col">
+                      {last.count} {files ? "files" : "defs"}
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
-                  <tr>
-                    <th scope="row">build time</th>
-                    <td>{first.buildSeconds.toFixed(2)} s</td>
-                    <td>{last.buildSeconds.toFixed(2)} s</td>
-                  </tr>
-                  {/* Two phases of the same build, as Next reports them. They
-                      do not add up to the build time: the rest is startup,
-                      page data and static generation. */}
+                  {/* Compile and type check are two phases of the same build, as
+                      Next reports them. They do not add up to the build time:
+                      the rest is startup, page data and static generation. */}
+                  {files ? null : phaseRow("build time", first.buildSeconds, last.buildSeconds)}
                   {phaseRow("compile", first.compileSeconds, last.compileSeconds)}
-                  {phaseRow("type check", first.typecheckSeconds, last.typecheckSeconds)}
+                  {files
+                    ? null
+                    : phaseRow("type check", first.typecheckSeconds, last.typecheckSeconds)}
                   {project !== control ? (
                     <tr>
                       <th scope="row">vs CSS Modules</th>
@@ -482,6 +494,10 @@ function ScaleChart({
                       <td>{overControl(last)}</td>
                     </tr>
                   ) : null}
+                  {files
+                    ? phaseRow("type check", first.typecheckSeconds, last.typecheckSeconds)
+                    : null}
+                  {files ? phaseRow("whole build", first.buildSeconds, last.buildSeconds) : null}
                 </tbody>
               </table>
             ) : null}
@@ -489,8 +505,10 @@ function ScaleChart({
         );
       })}
       <p className="scale-note">
-        Every panel shares one vertical scale, from zero to {high}s. Every count is built once, so a
-        few tenths of a second either way is noise.
+        Every panel shares one vertical scale, from zero to {high}s.{" "}
+        {files
+          ? `Lines are compile time, the median of ${data.rounds} rounds. A difference struck through has a 95% interval that crosses zero: treat it as zero.`
+          : "Every count is built once, so a few tenths of a second either way is noise."}
       </p>
     </div>
   );
@@ -771,11 +789,15 @@ function App() {
       <section className="section" id="scale">
         <SectionHeading
           eyebrow="02 / scale"
-          title="Distinct definitions"
+          title={
+            data?.scale && data.scale.unit !== "files" ? "Distinct definitions" : "Component files"
+          }
           detail={
-            data?.scale
-              ? `${data.scale.counts.join(" / ")} distinct styled definitions, holding the rendered instance count fixed.`
-              : "How the build changes as the number of styled definitions grows."
+            !data?.scale
+              ? "How the compile changes as the number of component files grows."
+              : data.scale.unit === "files"
+                ? `${data.scale.counts.join(" / ")} component files, ${data.scale.definitionsPerFile} distinct styled definitions in each.`
+                : `${data.scale.counts.join(" / ")} distinct styled definitions, holding the rendered instance count fixed.`
           }
         />
         {data?.scale?.measurements?.length ? (
