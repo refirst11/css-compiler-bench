@@ -104,16 +104,16 @@ scoreboard/         the Vite + React report
 
 ## What is measured
 
-| Measurement           | Unit                        | What it answers                                                                                                                               |
-| --------------------- | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Cold build**        | seconds ↓                   | what one clean `next build` costs this lane                                                                                                   |
-| **Library cost**      | ms                          | that build minus the control — everything adopting the library entails; median and 95% interval from each round's difference from the control |
-| **Scale**             | seconds at 10 / 100 / 1,000 | whether cost tracks the number of _distinct definitions_, with rendered instances held fixed                                                  |
-| **`.next` and CSS**   | bytes                       | build output size, with `.next/cache` excluded                                                                                                |
-| **Build cache**       | bytes                       | what Turbopack persisted into `.next/cache` compiling this lane                                                                               |
-| **Shipped structure** | bytes                       | the class-name machinery left in the SSR chunk                                                                                                |
-| **Client chunk**      | bytes                       | the same, rebuilt with the fixture marked `"use client"`                                                                                      |
-| **Binding escape**    | verdict                     | whether the lane compiles a value it has to evaluate to know                                                                                  |
+| Measurement           | Unit                   | What it answers                                                                                                                               |
+| --------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Cold build**        | seconds ↓              | what one clean `next build` costs this lane                                                                                                   |
+| **Library cost**      | ms                     | that build minus the control — everything adopting the library entails; median and 95% interval from each round's difference from the control |
+| **Scale**             | compile s, ms per file | whether compile cost tracks the number of _component files_, from 1 to 1,000 with ten distinct definitions in each                            |
+| **`.next` and CSS**   | bytes                  | build output size, with `.next/cache` excluded                                                                                                |
+| **Build cache**       | bytes                  | what Turbopack persisted into `.next/cache` compiling this lane                                                                               |
+| **Shipped structure** | bytes                  | the class-name machinery left in the SSR chunk                                                                                                |
+| **Client chunk**      | bytes                  | the same, rebuilt with the fixture marked `"use client"`                                                                                      |
+| **Binding escape**    | verdict                | whether the lane compiles a value it has to evaluate to know                                                                                  |
 
 > [!IMPORTANT]
 > **A difference smaller than the standard deviation is noise.** Every average is reported
@@ -122,16 +122,16 @@ scoreboard/         the Vite + React report
 ### How the numbers are taken
 
 - **Rounds.** Each lane is built once per round, `.next` deleted before every build. There
-  are as many rounds as lanes plus one (twice the lane count when it is odd), and the first
-  is discarded — twenty-six measured builds per lane today. The discarded round is not for V8
+  are as many rounds as lanes plus one, and the first
+  is discarded — fifteen measured builds per lane today. The discarded round is not for V8
   startup, since every build is its own process and pays that anyway, but for what only a
   first run pays: a cold OS page cache over `node_modules` and the toolchain, and a CPU not
   yet at its sustained clock
-- **Ordering.** Lane order follows a Williams design, a Latin square that over a full cycle
-  puts every lane in every position exactly once and behind every other lane exactly once:
-  no lane is systematically first on a cold machine, last on a hot one, or behind the same
-  heavy neighbour.
-  With an odd lane count the cycle is two rounds per lane
+- **Ordering.** Lane order follows a Williams design, a Latin square that puts every lane in
+  every position exactly once: no lane is systematically first on a cold machine or last on a
+  hot one. With an even lane count each lane also runs behind every other lane exactly once.
+  With an odd one that takes two rounds per lane, and the run stops at one, so neighbours
+  vary but are not fully balanced
 - **No parallelism.** Running the lanes at once would destroy the measurement rather than
   balance it — Turbopack already uses every core, and eleven concurrent builds on this
   laptop stretched each lane from 4.6–6.3s to 45–49s while inflating them unequally
@@ -145,8 +145,15 @@ scoreboard/         the Vite + React report
 - **Library cost** is everything adopting the library entails, not just time inside its
   compiler — a lane that moves the app off Next.js's SWC pipeline onto Babel pays for that
   here, because a user would too
-- **Scale** separates "how big is the codebase" from "how many elements are on screen" by
-  rebuilding the same lane at 10 / 100 / 1,000 distinct styled definitions
+- **Scale** asks what a bigger codebase costs. The cold build is a small app, where Next.js
+  itself is most of the time, so it says little about a compiler's own speed. The sweep
+  generates component files, ten distinct styled definitions in each, and rebuilds the lane at
+  1 and 1,000 of them (300 as well when run locally). It reports the compile phase Next records
+  in `.next/trace`, over five rounds after a discarded one, and each lane's difference from the
+  control in the same round with a 95% interval. A per-file cost includes everything a file
+  goes through: handing it to a loader and back, parsing, the transform and the CSS it emits.
+  Every definition is rendered once, so the page grows with the sweep; that lands in the whole
+  build time, not in the compile. The files are deleted when the run ends
 - **Bytes** are real file sizes summed recursively, not `du`, which rounds every file up to
   a disk block and overstates a tree of many small files
 - **Build cache** is kept apart from output size because it is not a proxy for it: the two
@@ -181,7 +188,7 @@ pnpm install       # one install at the root covers every lane and the scoreboar
 pnpm measure       # the full suite, exactly what CI runs
 # or one measurement at a time:
 pnpm bench                     # rounds = lanes + 1, first discarded
-pnpm bench:scale               # 10 / 100 / 1,000 distinct definitions
+pnpm bench:scale               # 1 / 300 / 1,000 component files
 pnpm bench:binding             # what each lane does with a value it must evaluate
 pnpm structure --client        # class-name structure, server and client
 pnpm bench:ssr                 # server render time of the 1,000 instances
