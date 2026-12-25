@@ -46,13 +46,28 @@ export type ScaleMeasurement = {
   // As Next reports them; absent in results recorded before the split.
   compileSeconds?: number | null;
   typecheckSeconds?: number | null;
+  // Absent from results of a sweep with a single set.
+  values?: ValueSet;
   // Absent from results that built each count once.
-  compileOverControl?: {
-    deltaMs: number;
-    ci95LowMs: number | null;
-    ci95HighMs: number | null;
-    significant: boolean | null;
-  } | null;
+  compileOverControl?: PairedCost | null;
+  buildOverControl?: PairedCost | null;
+};
+
+export type ValueSet = "reused" | "varied";
+
+export type PairedCost = {
+  deltaMs: number;
+  ci95LowMs: number | null;
+  ci95HighMs: number | null;
+  significant: boolean | null;
+};
+
+export type ScaleSlope = {
+  project: string;
+  label: string;
+  values?: ValueSet;
+  compileMsPerFileOverControl?: PairedCost | null;
+  buildMsPerFileOverControl?: PairedCost | null;
 };
 
 export type StructureMeasurement = {
@@ -128,8 +143,11 @@ export type BenchmarkData = {
     // redeploy from such a run's artifact.
     unit?: "files";
     definitionsPerFile?: number;
+    valueSets?: ValueSet[];
+    distinctValues?: Record<ValueSet, number>;
     rounds?: number;
     measurements: ScaleMeasurement[];
+    slopes?: ScaleSlope[];
     failures?: LaneFailure[];
   };
   binding?: {
