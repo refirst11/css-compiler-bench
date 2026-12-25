@@ -18,12 +18,14 @@ const baseline = laneList.find((lane) => lane.baseline)!;
 // CPU not yet at its sustained clock, a first touch of each file on disk.
 const WARMUP_ITERATIONS = numberFromEnv("BENCHMARK_WARMUP_ITERATIONS", 1);
 
-// One measured round per lane (two per lane when the count is odd), so that
-// the Williams design below hands every lane every position, and every
-// predecessor, exactly once. The default follows the lane count rather than a
-// constant: adding a lane is a folder here, and the balance would quietly stop
-// holding if the round count had to be remembered separately.
-const BALANCED_ROUNDS = laneList.length % 2 ? laneList.length * 2 : laneList.length;
+// One measured round per lane, so that the Williams design below hands every
+// lane every position exactly once. With an odd lane count this is half of its
+// cycle, so predecessors are not fully balanced: the second half would double
+// the longest step of the CI run for a gap most lanes do not separate in anyway.
+// The default follows the lane count rather than a constant: adding a lane is a
+// folder here, and the balance would quietly stop holding if the round count had
+// to be remembered separately.
+const BALANCED_ROUNDS = laneList.length;
 const ITERATIONS = numberFromEnv("BENCHMARK_ITERATIONS", BALANCED_ROUNDS + WARMUP_ITERATIONS);
 
 // A hung build must not consume the whole CI job; it is recorded as a lane
@@ -308,7 +310,7 @@ function runBenchmark() {
   console.log(
     `Library Cost = this lane's average build time minus ${baseline.name}'s (${baselineMean.toFixed(3)}s); ` +
       `Median Cost = the median of its per-round differences from ${baseline.name}. ` +
-      `Lane order follows a Williams design, so each lane held each position and followed each other lane once.`,
+      `Lane order follows a Williams design, so over one round per lane each lane held each position once.`,
   );
 
   updateResults({
