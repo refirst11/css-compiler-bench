@@ -347,13 +347,6 @@ h2 {
   color: var(--accent);
 }
 
-/* A cost no different from the control's at 95% confidence. */
-.indistinct {
-  opacity: 0.5;
-  text-decoration: line-through;
-  text-decoration-thickness: 1px;
-}
-
 /* 01 · Cost chart --------------------------------------------------------- */
 
 .speed-list {
@@ -649,7 +642,7 @@ h2 {
 
 .scale-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(200px, 100%), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(270px, 100%), 1fr));
   gap: 8px;
 }
 
@@ -691,6 +684,10 @@ h2 {
   stroke-width: 2;
 }
 
+:is(.scale-line, .scale-line-control).reused {
+  stroke-dasharray: 5 4;
+}
+
 .scale-line-control {
   stroke: var(--ink);
   stroke-opacity: 0.18;
@@ -719,7 +716,23 @@ h2 {
   color: var(--text-3);
   font-weight: 500;
   text-align: right;
+  vertical-align: top;
   white-space: nowrap;
+}
+
+.scale-values small {
+  display: block;
+  color: var(--text-3);
+  font-size: 0.85em;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: normal;
+}
+
+.scale-values tbody + tbody::before {
+  content: "";
+  display: block;
+  height: 6px;
 }
 
 .scale-values tbody th {
