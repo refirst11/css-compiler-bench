@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, type ReactNode } from "react";
 import { Notes, mechanismLabel } from "./Notes";
 import { repositoryUrl, useBenchmark } from "./data";
 import type {
@@ -6,8 +6,11 @@ import type {
   BenchmarkData,
   BuildMeasurement,
   LaneFailure,
+  PairedCost,
+  ScaleMeasurement,
   SsrMeasurement,
   StructureMeasurement,
+  ValueSet,
   WorkflowRun,
 } from "./types";
 
@@ -162,7 +165,7 @@ const formatDelta = (ms: number) => `${ms >= 0 ? "+" : "−"}${Math.abs(ms).toFi
 
 // Every lane pays for Next.js itself, so drawing absolute seconds spends most of
 // the line on a cost they all share. Measuring from the control instead leaves
-// only what the library adds. A dimmed bar is one whose 95% interval of the
+// only what the library adds. A striped bar is one whose 95% interval of the
 // paired per-round differences crosses zero: it cannot be told from the control.
 function CostChart({ measurements }: { measurements: BuildMeasurement[] }) {
   const bounds = measurements.flatMap((item) =>
@@ -266,17 +269,13 @@ function BuildTable({ measurements }: { measurements: BuildMeasurement[] }) {
                   "control"
                 ) : (
                   <>
-                    <span className={item.separation?.significant === false ? "indistinct" : ""}>
-                      {item.libraryCostMs.toFixed(1)} ms
-                    </span>
+                    {item.libraryCostMs.toFixed(1)} ms
                     {item.separation ? (
                       <small>
                         {item.separation.medianDeltaMs === undefined
                           ? ""
                           : `median ${item.separation.medianDeltaMs.toFixed(0)} ms · `}
-                        {item.separation.significant
-                          ? `95% ${item.separation.ci95LowMs.toFixed(0)} – ${item.separation.ci95HighMs.toFixed(0)} ms`
-                          : "within noise"}
+                        {`95% ${item.separation.ci95LowMs.toFixed(0)} – ${item.separation.ci95HighMs.toFixed(0)} ms`}
                       </small>
                     ) : null}
                   </>
@@ -300,15 +299,23 @@ function BuildTable({ measurements }: { measurements: BuildMeasurement[] }) {
 // the palette runs out at eight and the lines cross in a band a few tenths of a
 // second wide. One panel per lane on a shared scale compares the slopes without
 // asking the reader to hold a legend in their head.
-function phaseRow(name: string, first?: number | null, last?: number | null) {
-  if (first == null && last == null) return null;
-  const cell = (value?: number | null) => (value == null ? "—" : `${value.toFixed(2)} s`);
+const inSeconds = (value?: number | null) => (value == null ? "—" : `${value.toFixed(2)} s`);
+const signed = (value: number) => `${value >= 0 ? "+" : "−"}${Math.abs(value).toFixed(2)}`;
+
+// An estimate over the control with its 95% interval under it, always both: an
+// interval that crosses zero leaves the size open, it does not make it zero.
+function pairedCell(cost: PairedCost | null | undefined, unit: "s" | "ms") {
+  if (!cost) return "—";
+  const value = (ms: number) => signed(unit === "s" ? ms / 1000 : ms);
   return (
-    <tr>
-      <th scope="row">{name}</th>
-      <td>{cell(first)}</td>
-      <td>{cell(last)}</td>
-    </tr>
+    <>
+      {value(cost.deltaMs)} {unit}
+      {cost.ci95LowMs === null || cost.ci95HighMs === null ? null : (
+        <small>
+          {value(cost.ci95LowMs)} to {value(cost.ci95HighMs)}
+        </small>
+      )}
+    </>
   );
 }
 
@@ -329,9 +336,12 @@ function ScaleChart({
   // in. Older results swept definitions in one file and plot the whole build.
   const files = data.unit === "files";
   const unit = files ? "files" : "definitions";
-  const plotted = (item: (typeof data.measurements)[number]) =>
-    files ? (item.compileSeconds ?? item.buildSeconds) : item.buildSeconds;
-  const slowest = Math.max(...data.measurements.map(plotted));
+  const plotted = (item: ScaleMeasurement) =>
+    files ? (item.compileSeconds ?? null) : item.buildSeconds;
+  const slowest = Math.max(...data.measurements.map((item) => plotted(item) ?? 0));
+  // Results from before the sweep ran twice have one set and do not name it.
+  const valuesOf = (item: { values?: ValueSet }) => item.values ?? "varied";
+  const valueSets = data.valueSets ?? ["varied" as const];
 
   // The scale starts at zero, so a line's height is its whole time and a
   // lane that starts high is seen to. Gridlines on round seconds, at most six
@@ -366,31 +376,54 @@ function ScaleChart({
     padBottom -
     ((value - low) / Math.max(high - low, 0.001)) * (height - padTop - padBottom);
 
-  const series = (project: string) =>
-    data.measurements.filter((item) => item.project === project).sort((a, b) => a.count - b.count);
+  const series = (project: string, values: ValueSet) =>
+    data.measurements
+      .filter((item) => item.project === project && valuesOf(item) === values)
+      .sort((a, b) => a.count - b.count);
+  const path = (points: ScaleMeasurement[]) =>
+    points
+      .flatMap((item) => {
+        const value = plotted(item);
+        return value === null ? [] : [`${x(item.count)},${y(value)}`];
+      })
+      .join(" ");
 
   return (
     <div className="scale-grid">
       {lanes.map(([project, label]) => {
-        const points = series(project);
-        const first = points[0];
-        const last = points[points.length - 1];
-        // The same count built by the control lane, so each end reads as a
-        // cost over plain CSS Modules.
-        const controlAt = (count: number) =>
-          data.measurements.find((item) => item.project === control && item.count === count);
-        const overControl = (item: (typeof points)[number]) => {
-          const signed = (value: number) =>
-            `${value >= 0 ? "+" : "−"}${Math.abs(value).toFixed(2)}`;
-          const paired = item.compileOverControl;
-          if (paired) {
-            const delta = `${signed(paired.deltaMs / 1000)} s`;
-            if (paired.ci95LowMs === null || paired.ci95HighMs === null) return delta;
-            const interval = `95% interval ${signed(paired.ci95LowMs / 1000)} to ${signed(paired.ci95HighMs / 1000)} s`;
-            return <span title={interval}>{paired.significant ? delta : <s>{delta}</s>}</span>;
-          }
-          const base = controlAt(item.count);
-          return base ? `${signed(plotted(item) - plotted(base))} s` : "—";
+        const lines = valueSets
+          .map((values) => ({ values, points: series(project, values) }))
+          .filter((line) => line.points.length);
+        // A count too small to repeat a value was built once for both sets, as
+        // scripts/scale.ts decides it, and takes one column. Any other count
+        // takes one per set.
+        const isShared = ({ count }: ScaleMeasurement) =>
+          lines.length < 2 ||
+          count * (data.definitionsPerFile ?? 1) <= (data.distinctValues?.reused ?? 0);
+        const ends = [
+          ...lines
+            .map(({ values, points }) => ({ values, item: points[0], last: false }))
+            .filter(({ item }, index) => index === 0 || !isShared(item)),
+          ...lines
+            .filter(({ points }) => points.length > 1)
+            .map(({ values, points }) => ({ values, item: points[points.length - 1], last: true })),
+        ].map((end) => ({ ...end, key: `${end.item.count}-${end.values}` }));
+        const row = (name: string, cell: (end: (typeof ends)[number]) => ReactNode) => (
+          <tr>
+            <th scope="row">{name}</th>
+            {ends.map((end) => (
+              <td key={end.key}>{cell(end)}</td>
+            ))}
+          </tr>
+        );
+        const slopeOf = (values: ValueSet) =>
+          data.slopes?.find((slope) => slope.project === project && valuesOf(slope) === values);
+        // Definition-count results have no paired interval, only one build each.
+        const buildOverControl = (item: ScaleMeasurement) => {
+          const base = data.measurements.find(
+            (other) => other.project === control && other.count === item.count,
+          );
+          return base ? `${signed(item.buildSeconds - base.buildSeconds)} s` : "—";
         };
         return (
           <figure className="scale-panel" key={project}>
@@ -420,38 +453,46 @@ function ScaleChart({
                   </text>
                 </g>
               ))}
-              {/* The control's line, faint and underneath, as a reference. */}
-              {project !== control ? (
+              {/* The control's lines, faint and underneath, one per set so each
+                  of the lane's lines has its own to be read against. */}
+              {project === control
+                ? null
+                : valueSets.map((values) => (
+                    <polyline
+                      key={values}
+                      points={path(series(control, values))}
+                      fill="none"
+                      className={`scale-line-control ${values}`}
+                      strokeLinejoin="round"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  ))}
+              {lines.map(({ values, points }) => (
                 <polyline
-                  points={series(control)
-                    .map((item) => `${x(item.count)},${y(plotted(item))}`)
-                    .join(" ")}
+                  key={values}
+                  points={path(points)}
                   fill="none"
-                  className="scale-line-control"
-                  strokeLinecap="round"
+                  className={`scale-line ${values}`}
                   strokeLinejoin="round"
                   vectorEffect="non-scaling-stroke"
                 />
-              ) : null}
-              <polyline
-                points={points.map((item) => `${x(item.count)},${y(plotted(item))}`).join(" ")}
-                fill="none"
-                className="scale-line"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                vectorEffect="non-scaling-stroke"
-              />
-              {points.map((item) => (
-                <circle
-                  key={item.count}
-                  cx={x(item.count)}
-                  cy={y(plotted(item))}
-                  r="4"
-                  className="scale-dot"
-                >
-                  <title>{`${item.count} ${unit} — ${formatSeconds(plotted(item))}`}</title>
-                </circle>
               ))}
+              {lines.flatMap(({ values, points }) =>
+                points.map((item) => {
+                  const value = plotted(item);
+                  return value === null ? null : (
+                    <circle
+                      key={`${values}-${item.count}`}
+                      cx={x(item.count)}
+                      cy={y(value)}
+                      r="4"
+                      className="scale-dot"
+                    >
+                      <title>{`${item.count} ${unit}, ${values} values — ${formatSeconds(value)}`}</title>
+                    </circle>
+                  );
+                }),
+              )}
               {counts.map((count) => (
                 <text
                   key={count}
@@ -465,40 +506,66 @@ function ScaleChart({
               ))}
             </svg>
             {/* The two ends of the line, read off as a grid. */}
-            {first && last ? (
+            {ends.length ? (
               <table className="scale-values">
                 <thead>
                   <tr>
                     <td />
-                    <th scope="col">
-                      {first.count} {!files ? "defs" : first.count === 1 ? "file" : "files"}
-                    </th>
-                    <th scope="col">
-                      {last.count} {files ? "files" : "defs"}
-                    </th>
+                    {ends.map(({ key, values, item }) => (
+                      <th scope="col" key={key}>
+                        {item.count} {!files ? "defs" : item.count === 1 ? "file" : "files"}
+                        {isShared(item) ? null : <small>{values}</small>}
+                      </th>
+                    ))}
                   </tr>
                 </thead>
-                <tbody>
-                  {/* Compile and type check are two phases of the same build, as
-                      Next reports them. They do not add up to the build time:
-                      the rest is startup, page data and static generation. */}
-                  {files ? null : phaseRow("build time", first.buildSeconds, last.buildSeconds)}
-                  {phaseRow("compile", first.compileSeconds, last.compileSeconds)}
-                  {files
-                    ? null
-                    : phaseRow("type check", first.typecheckSeconds, last.typecheckSeconds)}
-                  {project !== control ? (
-                    <tr>
-                      <th scope="row">vs CSS Modules</th>
-                      <td>{overControl(first)}</td>
-                      <td>{overControl(last)}</td>
-                    </tr>
-                  ) : null}
-                  {files
-                    ? phaseRow("type check", first.typecheckSeconds, last.typecheckSeconds)
-                    : null}
-                  {files ? phaseRow("whole build", first.buildSeconds, last.buildSeconds) : null}
-                </tbody>
+                {/* Compile and type check are two phases of the same build, as
+                    Next reports them. They do not add up to the build time: the
+                    rest is startup, page data and static generation. */}
+                {files ? (
+                  <>
+                    <tbody>
+                      {row("compile", ({ item }) => inSeconds(item.compileSeconds))}
+                      {project === control ? null : (
+                        <>
+                          {row("over control", ({ item }) =>
+                            pairedCell(item.compileOverControl, "s"),
+                          )}
+                          {row("per file", ({ values, last }) =>
+                            last
+                              ? pairedCell(slopeOf(values)?.compileMsPerFileOverControl, "ms")
+                              : null,
+                          )}
+                        </>
+                      )}
+                    </tbody>
+                    <tbody>
+                      {row("whole build", ({ item }) => inSeconds(item.buildSeconds))}
+                      {project === control ? null : (
+                        <>
+                          {row("over control", ({ item }) =>
+                            pairedCell(item.buildOverControl, "s"),
+                          )}
+                          {row("per file", ({ values, last }) =>
+                            last
+                              ? pairedCell(slopeOf(values)?.buildMsPerFileOverControl, "ms")
+                              : null,
+                          )}
+                        </>
+                      )}
+                      {row("type check", ({ item }) => inSeconds(item.typecheckSeconds))}
+                    </tbody>
+                  </>
+                ) : (
+                  <tbody>
+                    {row("build time", ({ item }) => inSeconds(item.buildSeconds))}
+                    {row("compile", ({ item }) => inSeconds(item.compileSeconds))}
+                    {row("type check", ({ item }) => inSeconds(item.typecheckSeconds))}
+                    {project === control
+                      ? null
+                      : row("vs CSS Modules", ({ item }) => buildOverControl(item))}
+                  </tbody>
+                )}
               </table>
             ) : null}
           </figure>
@@ -507,7 +574,11 @@ function ScaleChart({
       <p className="scale-note">
         Every panel shares one vertical scale, from zero to {high}s.{" "}
         {files
-          ? `Lines are compile time, the median of ${data.rounds} rounds. A difference struck through has a 95% interval that crosses zero: treat it as zero.`
+          ? `Lines are compile time, the median of ${data.rounds} rounds, with CSS Modules in grey.${
+              valueSets.length > 1 && data.distinctValues
+                ? ` Solid lines share ${data.distinctValues.varied} distinct values among all definitions, dashed ones ${data.distinctValues.reused}.`
+                : ""
+            } Under each cost over the control is its 95% interval; one that crosses zero is inconclusive, not zero. Per file is the average over ${counts[0]}–${counts[counts.length - 1]} files.`
           : "Every count is built once, so a few tenths of a second either way is noise."}
       </p>
     </div>
@@ -619,7 +690,7 @@ function StructureTable({
   );
 }
 
-// Fastest first, like the build table. A difference is struck through unless
+// Fastest first, like the build table. A difference is inconclusive unless
 // every round fell on the same side of the control and its median clears the
 // control's own round-to-round spread.
 function SsrTable({ measurements }: { measurements: SsrMeasurement[] }) {
@@ -657,14 +728,10 @@ function SsrTable({ measurements }: { measurements: SsrMeasurement[] }) {
                   "control"
                 ) : (
                   <>
-                    <span className={item.overControl.significant ? "" : "indistinct"}>
-                      {item.overControl.medianDeltaMs >= 0 ? "+" : "−"}
-                      {Math.abs(item.overControl.medianDeltaMs).toFixed(2)} ms
-                    </span>
+                    {signed(item.overControl.medianDeltaMs)} ms
                     <small>
-                      {item.overControl.significant
-                        ? `rounds ${item.overControl.minDeltaMs.toFixed(1)} – ${item.overControl.maxDeltaMs.toFixed(1)} ms`
-                        : "within noise"}
+                      {`rounds ${item.overControl.minDeltaMs.toFixed(1)} – ${item.overControl.maxDeltaMs.toFixed(1)} ms`}
+                      {item.overControl.significant ? "" : " · inconclusive"}
                     </small>
                   </>
                 )}
@@ -772,9 +839,9 @@ function App() {
             {fastest !== null && (
               <p className="annotation">
                 Fastest observed average: <strong>{formatSeconds(fastest)}</strong>. Each bar is the
-                library cost against the control; a dimmed bar, or a cost struck through in the
-                table, is not distinguishable from the control at 95% confidence: treat it as zero,
-                not as a ranking.
+                library cost against the control; a striped bar has a 95% interval that crosses
+                zero, so this run cannot say which side of the control it falls on. Lanes whose
+                intervals overlap are not ranked by it either.
               </p>
             )}
           </>
@@ -796,7 +863,7 @@ function App() {
             !data?.scale
               ? "How the compile changes as the number of component files grows."
               : data.scale.unit === "files"
-                ? `${data.scale.counts.join(" / ")} component files, ${data.scale.definitionsPerFile} distinct styled definitions in each.`
+                ? `${data.scale.counts.join(" / ")} component files, ${data.scale.definitionsPerFile} styled definitions in each.`
                 : `${data.scale.counts.join(" / ")} distinct styled definitions, holding the rendered instance count fixed.`
           }
         />
@@ -869,10 +936,10 @@ function App() {
             <SsrTable measurements={data.ssr.measurements} />
             <p className="annotation">
               Each round renders every lane once more and is compared with the control's render in
-              the same round. A difference struck through changed sign between rounds or stayed
+              the same round. An inconclusive difference changed sign between rounds or stayed
               inside the control's own round-to-round spread
-              {data.ssr.noiseFloorMs === null ? "" : ` (${data.ssr.noiseFloorMs.toFixed(2)} ms)`}:
-              treat it as zero. The time includes the local HTTP round trip every lane shares.
+              {data.ssr.noiseFloorMs === null ? "" : ` (${data.ssr.noiseFloorMs.toFixed(2)} ms)`}.
+              The time includes the local HTTP round trip every lane shares.
             </p>
           </>
         ) : (
